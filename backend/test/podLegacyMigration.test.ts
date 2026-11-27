@@ -7,6 +7,7 @@ import {
   LegacyMigrationFailure,
   migrateLegacyPodEvidence,
   migrationConnectionOptions,
+  parseMigrationArguments,
   parseMigrationApplyOption,
   safeLegacyMigrationFailureMessage,
   updateLegacyFileMetadata,
@@ -63,6 +64,16 @@ describe('legacy POD evidence migration', () => {
     expect(parseMigrationApplyOption([])).toBe(false);
     expect(parseMigrationApplyOption(['--apply'])).toBe(true);
     expect(() => parseMigrationApplyOption(['--apply', '--other'])).toThrow(/Usage:/);
+    expect(parseMigrationArguments([
+      '--dispatch-id', '6aef441c9a8fbc2a988f1ece',
+      '--pod-id', '6af02147ce6121fd35ba6c34',
+    ])).toEqual({
+      apply: false,
+      dispatchId: '6aef441c9a8fbc2a988f1ece',
+      podId: '6af02147ce6121fd35ba6c34',
+    });
+    expect(() => parseMigrationArguments(['--pod-id', '6af02147ce6121fd35ba6c34'])).toThrow(/Usage:/);
+    expect(() => parseMigrationArguments(['--dispatch-id', 'not-an-object-id'])).toThrow(/24-character/);
 
     const mongooseSet = vi.fn();
     const schemaSet = vi.fn();
@@ -95,8 +106,56 @@ describe('legacy POD evidence migration', () => {
       }),
       false,
     );
-    expect(counts).toEqual({ available: 2, migrated: 0, missing: 0, invalid: 0 });
+    expect(counts).toMatchObject({ available: 2, migrated: 0, missing: 0, invalid: 0 });
+    expect(counts.files).toHaveLength(2);
     expect(readCount).toBe(2);
+  });
+
+  it('limits a dispatch-targeted dry run to that one completed POD record', async () => {
+    const dispatchId = new mongoose.Types.ObjectId('6aef441c9a8fbc2a988f1ece');
+    const podId = new mongoose.Types.ObjectId('6af02147ce6121fd35ba6c34');
+    const expectedPhoto = legacyFile('82d34d47-b638-46c4-abac-d1cfe21c696f.jpg');
+    const expectedSignature = legacyFile('9fbd1a84-240e-4824-b54e-d1ad0a4b47ce.png');
+    const targetRecord = {
+      ...record(podId.toString(), expectedPhoto, expectedSignature),
+      dispatchRequestId: dispatchId,
+    };
+    const otherRecord = {
+      ...record('6af02147ce6121fd35ba6c35'),
+      dispatchRequestId: new mongoose.Types.ObjectId('6aef441c9a8fbc2a988f1ed0'),
+    };
+    const queriedCollections: string[] = [];
+    const result = await migrateLegacyPodEvidence(
+      operations({ drafts: [targetRecord], proofs: [otherRecord, targetRecord] }, {
+        records: async function* (collection) {
+          queriedCollections.push(collection);
+          yield* collection === 'proofs' ? [otherRecord, targetRecord] : [targetRecord];
+        },
+        upload: async () => { throw new Error('dry run must not upload'); },
+        updateMetadata: async () => { throw new Error('dry run must not update MongoDB'); },
+      }),
+      false,
+      { dispatchId, podId },
+    );
+
+    expect(queriedCollections).toEqual(['proofs']);
+    expect(result.available).toBe(2);
+    expect(result.files).toEqual([
+      {
+        recordId: podId.toString(),
+        dispatchRequestId: dispatchId.toString(),
+        type: 'photo',
+        legacyStorageKey: expectedPhoto.storageKey,
+        targetStorageKey: `pod/${expectedPhoto.storageKey}`,
+      },
+      {
+        recordId: podId.toString(),
+        dispatchRequestId: dispatchId.toString(),
+        type: 'signature',
+        legacyStorageKey: expectedSignature.storageKey,
+        targetStorageKey: `pod/${expectedSignature.storageKey}`,
+      },
+    ]);
   });
 
   it('reports absent collections without creating them', () => {
@@ -227,7 +286,8 @@ describe('legacy POD evidence migration', () => {
       }),
       false,
     );
-    expect(result).toEqual({ available: 0, migrated: 0, missing: 1, invalid: 3 });
+    expect(result).toMatchObject({ available: 0, migrated: 0, missing: 1, invalid: 3 });
+    expect(result.files).toEqual([]);
   });
 
   it('does not upload already-migrated evidence on a rerun', async () => {

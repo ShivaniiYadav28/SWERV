@@ -1,6 +1,6 @@
 import '../config/loadEnv.js';
 import mongoose from 'mongoose';
-import { migrateLegacyPodEvidence, assertRequiredCollectionsExist, updateLegacyFileMetadata, uploadLegacyObject, configureMigrationModels, migrationConnectionOptions, parseMigrationApplyOption, safeLegacyMigrationFailureMessage, type LegacyPodRecord } from '../services/podLegacyMigration.js';
+import { migrateLegacyPodEvidence, assertRequiredCollectionsExist, updateLegacyFileMetadata, uploadLegacyObject, configureMigrationModels, migrationConnectionOptions, parseMigrationArguments, safeLegacyMigrationFailureMessage, type LegacyPodRecord } from '../services/podLegacyMigration.js';
 import {
   readPodImage,
   storePodImage,
@@ -9,8 +9,17 @@ import {
   type StoredPodFile,
 } from '../services/podStorageService.js';
 
+async function* noLegacyRecords(): AsyncGenerator<LegacyPodRecord> {}
+
 async function main(): Promise<void> {
-  const apply = parseMigrationApplyOption(process.argv.slice(2));
+  const options = parseMigrationArguments(process.argv.slice(2));
+  const { apply } = options;
+  const target = options.dispatchId
+    ? {
+        dispatchId: new mongoose.Types.ObjectId(options.dispatchId),
+        ...(options.podId ? { podId: new mongoose.Types.ObjectId(options.podId) } : {}),
+      }
+    : undefined;
   if (apply) {
     if (process.env.POD_STORAGE_PROVIDER?.trim() !== 's3') {
       throw new Error('Set POD_STORAGE_PROVIDER=s3 before applying the migration.');
@@ -25,9 +34,11 @@ async function main(): Promise<void> {
 
   configureMigrationModels(mongoose, []);
   const { ProofOfDelivery, ProofOfDeliveryDraft } = await import('../models/ProofOfDelivery.js');
+  const { DispatchRequest } = await import('../models/DispatchRequest.js');
   configureMigrationModels(mongoose, [
     ProofOfDelivery.schema,
     ProofOfDeliveryDraft.schema,
+    DispatchRequest.schema,
   ]);
 
   await mongoose.connect(mongoUri, migrationConnectionOptions());
@@ -37,11 +48,9 @@ async function main(): Promise<void> {
 
     const draftCollectionName = ProofOfDeliveryDraft.collection.collectionName;
     const proofCollectionName = ProofOfDelivery.collection.collectionName;
+    const dispatchCollectionName = DispatchRequest.collection.collectionName;
     const existingCollections = await database
-      .listCollections(
-        { name: { $in: [draftCollectionName, proofCollectionName] } },
-        { nameOnly: true },
-      )
+      .listCollections({}, { nameOnly: true })
       .toArray();
     assertRequiredCollectionsExist(
       existingCollections.map((collection) => collection.name),
@@ -50,10 +59,41 @@ async function main(): Promise<void> {
 
     const drafts = database.collection<LegacyPodRecord>(draftCollectionName);
     const proofs = database.collection<LegacyPodRecord>(proofCollectionName);
+    if (target) {
+      const dispatchExists = await database
+        .collection(dispatchCollectionName)
+        .findOne({ _id: target.dispatchId }, { projection: { _id: 1 } });
+      if (!dispatchExists) {
+        throw new Error('The requested dispatch/POD record pair was not found.');
+      }
+      const targetFilter = {
+        dispatchRequestId: target.dispatchId,
+        ...(target.podId ? { _id: target.podId } : {}),
+      };
+      const matchingProofs = await proofs
+        .find(targetFilter, { projection: { _id: 1, dispatchRequestId: 1 } })
+        .limit(2)
+        .toArray();
+      if (matchingProofs.length !== 1) {
+        throw new Error(
+          matchingProofs.length === 0
+            ? 'The requested dispatch/POD record pair was not found.'
+            : 'The requested dispatch has multiple POD records; refusing targeted migration.',
+        );
+      }
+    }
     const counts = await migrateLegacyPodEvidence(
       {
-        records: (collection) =>
-          collection === 'drafts' ? drafts.find({}) : proofs.find({}),
+        records: (collection, selectedTarget) => {
+          if (selectedTarget) {
+            if (collection === 'drafts') return noLegacyRecords();
+            return proofs.find({
+              dispatchRequestId: selectedTarget.dispatchId,
+              ...(selectedTarget.podId ? { _id: selectedTarget.podId } : {}),
+            });
+          }
+          return collection === 'drafts' ? drafts.find({}) : proofs.find({});
+        },
         readLocal: readPodImage,
         upload: (type, file, bytes) =>
           uploadLegacyObject(
@@ -75,6 +115,7 @@ async function main(): Promise<void> {
         },
       },
       apply,
+      target,
     );
 
     console.info(
@@ -82,6 +123,14 @@ async function main(): Promise<void> {
         `${counts.available} readable legacy files, ${counts.migrated} migrated, ` +
         `${counts.missing} missing, ${counts.invalid} invalid.`,
     );
+    if (target) {
+      console.info(
+        `Target dispatch: #${target.dispatchId.toString().slice(-8).toUpperCase()} ` +
+          `(${target.dispatchId.toString()}); POD record: ${target.podId?.toString() ?? 'unique record for dispatch'}.`,
+      );
+      console.info(`Targeted evidence plan: ${JSON.stringify(counts.files)}`);
+      console.info('Targeted POD records selected: 1; drafts and all other POD records were skipped.');
+    }
   } finally {
     await mongoose.disconnect();
   }

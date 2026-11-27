@@ -220,6 +220,19 @@ npm run pod:migrate-legacy
 npm run pod:migrate-legacy -- --apply
 ```
 
+For a single completed delivery, pass its full MongoDB DispatchRequest ID.
+Targeted mode verifies that the dispatch exists, requires exactly one matching
+completed POD record, skips draft records, and reports only that record's
+readable photo/signature references. Add `--pod-id` to pin the migration to a
+specific POD document as an additional safeguard:
+
+```sh
+npm run pod:migrate-legacy -- --dispatch-id <24-character-dispatch-object-id> --pod-id <24-character-pod-object-id>
+```
+
+Targeted mode is still read-only unless `--apply` is explicitly supplied.
+Review the printed dispatch/POD IDs and evidence plan before any apply run.
+
 Apply processes draft records before completed records, then each photo and
 signature sequentially. It uploads readable evidence to a deterministic
 `pod/` object key based on the legacy key and conditionally updates only that

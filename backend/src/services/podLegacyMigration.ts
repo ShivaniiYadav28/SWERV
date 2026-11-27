@@ -6,11 +6,23 @@ import type { PodFileType, StoredPodFile } from './podStorageService.js';
 
 export type LegacyPodRecord = {
   _id: ObjectId;
+  dispatchRequestId?: ObjectId;
   photo?: StoredPodFile | null;
   signature?: StoredPodFile | null;
 };
 
 export type LegacyPodCollection = 'drafts' | 'proofs';
+export type LegacyMigrationTarget = {
+  dispatchId: ObjectId;
+  podId?: ObjectId;
+};
+export type LegacyMigrationFilePlan = {
+  recordId: string;
+  dispatchRequestId: string | null;
+  type: PodFileType;
+  legacyStorageKey: string;
+  targetStorageKey: string;
+};
 export type MigrationConnectionOptions = {
   autoCreate: false;
   autoIndex: false;
@@ -21,10 +33,14 @@ export type LegacyMigrationCounts = {
   migrated: number;
   missing: number;
   invalid: number;
+  files: LegacyMigrationFilePlan[];
 };
 
 export type LegacyMigrationOperations = {
-  records: (collection: LegacyPodCollection) => AsyncIterable<LegacyPodRecord>;
+  records: (
+    collection: LegacyPodCollection,
+    target?: LegacyMigrationTarget,
+  ) => AsyncIterable<LegacyPodRecord>;
   readLocal: (file: StoredPodFile) => Promise<Buffer>;
   upload: (type: PodFileType, file: StoredPodFile, bytes: Buffer) => Promise<StoredPodFile>;
   updateMetadata: (
@@ -86,7 +102,9 @@ export function safeLegacyMigrationFailureMessage(error: unknown): string {
   if (
     error instanceof Error &&
     (error.message.startsWith('Set POD_STORAGE_PROVIDER=') ||
-      error.message.startsWith('MONGO_URI is required'))
+      error.message.startsWith('MONGO_URI is required') ||
+      error.message.startsWith('The requested dispatch/POD record pair was not found.') ||
+      error.message.startsWith('The requested dispatch has multiple POD records;'))
   ) {
     return error.message;
   }
@@ -94,11 +112,48 @@ export function safeLegacyMigrationFailureMessage(error: unknown): string {
 }
 
 export function parseMigrationApplyOption(arguments_: readonly string[]): boolean {
+  return parseMigrationArguments(arguments_).apply;
+}
+
+export function parseMigrationArguments(arguments_: readonly string[]): {
+  apply: boolean;
+  dispatchId?: string;
+  podId?: string;
+} {
   const options = arguments_.filter((argument) => argument.startsWith('--'));
-  if (options.some((option) => option !== '--apply') || options.length > 1) {
-    throw new Error('Usage: npm run pod:migrate-legacy [--apply]');
+  const parsed: { apply: boolean; dispatchId?: string; podId?: string } = { apply: false };
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const argument = arguments_[index];
+    if (argument === '--apply') {
+      if (parsed.apply) throw new Error('Usage: npm run pod:migrate-legacy [--apply] [--dispatch-id <id> [--pod-id <id>]]');
+      parsed.apply = true;
+    } else if (argument === '--dispatch-id' || argument === '--pod-id') {
+      const value = arguments_[index + 1];
+      if (!value || value.startsWith('--')) {
+        throw new Error('Usage: npm run pod:migrate-legacy [--apply] [--dispatch-id <id> [--pod-id <id>]]');
+      }
+      if (argument === '--dispatch-id') {
+        if (parsed.dispatchId) throw new Error('Usage: npm run pod:migrate-legacy [--apply] [--dispatch-id <id> [--pod-id <id>]]');
+        parsed.dispatchId = value;
+      } else {
+        if (parsed.podId) throw new Error('Usage: npm run pod:migrate-legacy [--apply] [--dispatch-id <id> [--pod-id <id>]]');
+        parsed.podId = value;
+      }
+      index += 1;
+    } else {
+      throw new Error('Usage: npm run pod:migrate-legacy [--apply] [--dispatch-id <id> [--pod-id <id>]]');
+    }
   }
-  return options.includes('--apply');
+  if (options.length > 3 || (parsed.podId && !parsed.dispatchId)) {
+    throw new Error('Usage: npm run pod:migrate-legacy [--apply] [--dispatch-id <id> [--pod-id <id>]]');
+  }
+  if (
+    (parsed.dispatchId && !/^[0-9a-f]{24}$/i.test(parsed.dispatchId)) ||
+    (parsed.podId && !/^[0-9a-f]{24}$/i.test(parsed.podId))
+  ) {
+    throw new Error('Dispatch and POD IDs must be 24-character MongoDB ObjectIds.');
+  }
+  return parsed;
 }
 
 export function configureMigrationModels(
@@ -190,19 +245,31 @@ export async function uploadLegacyObject(
 export async function migrateLegacyPodEvidence(
   operations: LegacyMigrationOperations,
   apply: boolean,
+  target?: LegacyMigrationTarget,
 ): Promise<LegacyMigrationCounts> {
   const counts: LegacyMigrationCounts = {
     available: 0,
     migrated: 0,
     missing: 0,
     invalid: 0,
+    files: [],
   };
   const migratedFiles = new Map<string, { file: StoredPodFile; digest: string }>();
 
-  for (const collection of ['drafts', 'proofs'] as const) {
-    for await (const record of operations.records(collection)) {
+  const collections = target ? ['proofs'] as const : ['drafts', 'proofs'] as const;
+  for (const collection of collections) {
+    for await (const record of operations.records(collection, target)) {
       if (!record || typeof record !== 'object' || !(record._id instanceof mongoose.Types.ObjectId)) {
         counts.invalid += 1;
+        continue;
+      }
+      if (
+        target &&
+        (
+          record.dispatchRequestId?.toString().toLowerCase() !== target.dispatchId.toString().toLowerCase() ||
+          (target.podId && record._id.toString().toLowerCase() !== target.podId.toString().toLowerCase())
+        )
+      ) {
         continue;
       }
       for (const type of ['photo', 'signature'] as const) {
@@ -243,6 +310,14 @@ export async function migrateLegacyPodEvidence(
           continue;
         }
         counts.available += 1;
+        const targetStorageKey = `pod/${file.storageKey}`;
+        counts.files.push({
+          recordId: record._id.toString(),
+          dispatchRequestId: record.dispatchRequestId?.toString() ?? null,
+          type,
+          legacyStorageKey: file.storageKey,
+          targetStorageKey,
+        });
         if (!apply) continue;
 
         const sourceKey = legacyFileKey(file);
