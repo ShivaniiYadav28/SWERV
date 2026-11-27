@@ -5,12 +5,15 @@ from __future__ import annotations
 import unittest
 import json
 import sys
+import tempfile
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 
 import numpy as np
+import pandas as pd
 
 from src import dataset, training
 
@@ -284,6 +287,231 @@ class DatasetExtractionTests(unittest.TestCase):
         )
         self.assertIsNone(report["planned_chronological_test_set_size"])
 
+    def test_real_export_requires_matching_pod_delivery_timestamp(self) -> None:
+        request, events = completed_delivery()
+        pod = {
+            "_id": "pod-1",
+            "dispatchRequestId": request["_id"],
+            "deliveredAt": timestamp(30),
+        }
+
+        dataframe, report = dataset.prepare_dataset([request], events, [pod])
+
+        self.assertEqual(len(dataframe), 1)
+        self.assertEqual(dataframe.loc[0, "dispatch_id"], "delivery-1")
+        self.assertEqual(dataframe.loc[0, "pod_id"], "pod-1")
+        self.assertEqual(dataframe.loc[0, "pod_delivered_at"], timestamp(30).isoformat())
+        self.assertEqual(report["pod_timestamp_conflicts"], 0)
+        self.assertEqual(dataframe.columns.tolist(), [
+            *dataset.REAL_FEATURE_COLUMNS,
+            dataset.TARGET_COLUMN,
+            "dispatch_id",
+            "pod_id",
+            "lifecycle_delivered_at",
+            "pod_delivered_at",
+        ])
+        self.assertNotIn("dispatch_id", dataset.REAL_FEATURE_COLUMNS)
+        self.assertNotIn("pod_id", dataset.REAL_FEATURE_COLUMNS)
+        self.assertFalse(set(dataset.LOCATION_COLUMNS) & set(dataframe.columns))
+
+    def test_real_export_excludes_missing_conflicting_and_duplicate_pods(self) -> None:
+        request, events = completed_delivery()
+        missing, _ = completed_delivery()
+        missing["_id"] = "missing-pod"
+        conflicting, _ = completed_delivery()
+        conflicting["_id"] = "conflicting-pod"
+        duplicate, _ = completed_delivery()
+        duplicate["_id"] = "duplicate-pod"
+        pods = [
+            {"_id": "pod-valid", "dispatchRequestId": "delivery-1", "deliveredAt": timestamp(30)},
+            {"_id": "pod-conflict", "dispatchRequestId": "conflicting-pod", "deliveredAt": timestamp(31)},
+            {"_id": "pod-duplicate-a", "dispatchRequestId": "duplicate-pod", "deliveredAt": timestamp(30)},
+            {"_id": "pod-duplicate-b", "dispatchRequestId": "duplicate-pod", "deliveredAt": timestamp(30)},
+        ]
+        requests = [request, missing, conflicting, duplicate]
+        all_events = []
+        for current_request in requests:
+            current_events = [dict(event) for event in events]
+            for event in current_events:
+                event["dispatchRequestId"] = current_request["_id"]
+            all_events.extend(current_events)
+
+        dataframe, report = dataset.prepare_dataset(
+            requests, all_events, pods
+        )
+
+        self.assertEqual(dataframe["dispatch_id"].tolist(), ["delivery-1"])
+        self.assertEqual(report["invalid_row_reasons"], {
+            "duplicate_pod_records": 1,
+            "missing_pod_delivery_timestamp": 1,
+            "pod_lifecycle_delivery_conflict": 1,
+        })
+        self.assertEqual(report["incomplete_pod_records"], 1)
+        self.assertEqual(report["pod_timestamp_conflicts"], 1)
+
+    def test_real_export_splits_chronologically_and_writes_hashed_manifest(self) -> None:
+        rows = pd.DataFrame({
+            "assigned_at": [
+                (START + timedelta(hours=index)).isoformat() for index in range(20)
+            ],
+            "lifecycle_delivered_at": [
+                (START + timedelta(hours=index)).isoformat() for index in range(20)
+            ],
+            "dispatch_id": [f"dispatch-{index}" for index in range(20)],
+            "pod_id": [f"pod-{index}" for index in range(20)],
+        })
+
+        split_data = dataset.add_chronological_splits(rows)
+        self.assertEqual(split_data["dataset_split"].tolist(),
+                         ["train"] * 14 + ["validation"] * 3 + ["test"] * 3)
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            split_data["pickup_latitude"] = 47.0
+            split_data["destination_longitude"] = -122.0
+            csv_path, report_path, manifest_path = dataset.write_real_outputs(
+                split_data,
+                {"valid_training_records": len(split_data)},
+                Path(temporary_directory),
+            )
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            exported = pd.read_csv(csv_path)
+            self.assertEqual(manifest["synthetic_rows"], 0)
+            self.assertFalse(set(dataset.LOCATION_COLUMNS) & set(exported.columns))
+            self.assertEqual(manifest["feature_columns"], dataset.REAL_FEATURE_COLUMNS)
+            self.assertEqual(manifest["csv_sha256"], dataset._sha256_file(csv_path))
+            self.assertEqual(
+                manifest["quality_report_sha256"],
+                dataset._sha256_file(report_path),
+            )
+
+    def test_real_fetch_streams_projected_records_and_closes_read_only_client(self) -> None:
+        class FakeCursor(list):
+            def batch_size(self, _size: int):
+                return self
+
+        class ReadOnlyCollection:
+            def __init__(self, rows: list[dict]):
+                self.rows = rows
+                self.calls = []
+
+            def find(self, query: dict, projection: dict):
+                self.calls.append((query, projection))
+                return FakeCursor(self.rows)
+
+        class ReadOnlyDatabase:
+            def __init__(self):
+                self.collections = {
+                    "dispatchrequests": ReadOnlyCollection([
+                        {"_id": "real", "dataSource": "operational"},
+                        {"_id": "demo", "dataSource": "synthetic"},
+                    ]),
+                    "dispatchrequestactivities": ReadOnlyCollection([]),
+                    "proofofdeliveries": ReadOnlyCollection([]),
+                }
+
+            def __getitem__(self, name: str):
+                return self.collections[name]
+
+        class ReadOnlyClient:
+            def __init__(self):
+                self.database = ReadOnlyDatabase()
+                self.closed = False
+
+            def __getitem__(self, _name: str):
+                return self.database
+
+            def close(self):
+                self.closed = True
+
+        client = ReadOnlyClient()
+        with patch.object(dataset, "MongoClient", return_value=client):
+            requests, activities, pods, excluded, unknown = dataset.fetch_real_completed_records(
+                "hidden", "test"
+            )
+
+        self.assertEqual([row["_id"] for row in requests], ["real"])
+        self.assertEqual((activities, pods, excluded, unknown), ([], [], 1, 0))
+        self.assertTrue(client.closed)
+        self.assertEqual(
+            client.database.collections["proofofdeliveries"].calls[0][1],
+            dataset.POD_PROJECTION,
+        )
+        self.assertIn("proofofdeliveries", client.database.collections)
+        self.assertNotIn("proofOfDeliveries", client.database.collections)
+        self.assertNotIn("photo", dataset.POD_PROJECTION)
+        self.assertNotIn("signature", dataset.POD_PROJECTION)
+        self.assertFalse(set(dataset.LOCATION_COLUMNS) & set(dataset.REQUEST_PROJECTION))
+        self.assertNotIn("pickup.latitude", dataset.REQUEST_PROJECTION)
+        self.assertNotIn("delivery.latitude", dataset.REQUEST_PROJECTION)
+        self.assertNotIn("newValue.coordinates", dataset.ACTIVITY_PROJECTION)
+
+    def test_real_fetch_excludes_unknown_provenance(self) -> None:
+        class FakeCursor(list):
+            def batch_size(self, _size: int):
+                return self
+
+        class ReadOnlyCollection:
+            def __init__(self, rows: list[dict]):
+                self.rows = rows
+
+            def find(self, _query: dict, **_kwargs):
+                return FakeCursor(self.rows)
+
+        class ReadOnlyDatabase:
+            def __init__(self):
+                self.collections = {
+                    "dispatchrequests": ReadOnlyCollection([
+                        {"_id": "real", "dataSource": "operational"},
+                        {"_id": "synthetic", "dataSource": "synthetic"},
+                        {"_id": "synthetic-fixture", "dataSource": "synthetic_fixture"},
+                        {"_id": "unmarked"},
+                        {"_id": "unknown", "dataSource": "imported"},
+                    ]),
+                    "dispatchrequestactivities": ReadOnlyCollection([]),
+                    "proofofdeliveries": ReadOnlyCollection([]),
+                }
+
+            def __getitem__(self, name: str):
+                return self.collections[name]
+
+        class ReadOnlyClient:
+            def __init__(self):
+                self.database = ReadOnlyDatabase()
+
+            def __getitem__(self, _name: str):
+                return self.database
+
+            def close(self):
+                pass
+
+        with patch.object(dataset, "MongoClient", return_value=ReadOnlyClient()):
+            requests, _, _, synthetic_count, unknown_count = (
+                dataset.fetch_real_completed_records("hidden", "test")
+            )
+
+        self.assertEqual([request["_id"] for request in requests], ["real"])
+        self.assertEqual(synthetic_count, 2)
+        self.assertEqual(unknown_count, 2)
+
+    def test_equal_assignment_timestamps_never_cross_split_boundaries(self) -> None:
+        assignment_times = [
+            START + timedelta(hours=index) for index in range(13)
+        ] + [START + timedelta(hours=13)] * 3 + [
+            START + timedelta(hours=index) for index in range(14, 18)
+        ]
+        rows = pd.DataFrame({
+            "assigned_at": [timestamp_value.isoformat() for timestamp_value in assignment_times],
+            "dispatch_id": [f"dispatch-{index}" for index in range(len(assignment_times))],
+        })
+
+        split_data = dataset.add_chronological_splits(rows)
+        shared_timestamp_splits = split_data.loc[
+            split_data["assigned_at"] == (START + timedelta(hours=13)).isoformat(),
+            "dataset_split",
+        ].unique()
+
+        self.assertEqual(len(shared_timestamp_splits), 1)
+        self.assertEqual(set(split_data["dataset_split"]), {"train", "validation", "test"})
+
     def test_training_threshold_and_chronological_rules_are_unchanged(self) -> None:
         self.assertEqual(dataset.MINIMUM_TRAINING_RECORDS, 200)
         self.assertEqual(training.MINIMUM_RECORDS_FOR_TRAINING, 200)
@@ -293,11 +521,16 @@ class DatasetExtractionTests(unittest.TestCase):
 
     def test_check_mode_prints_progress_without_writing_dataset_files(self) -> None:
         request, events = completed_delivery()
+        pod = {"_id": "pod-1", "dispatchRequestId": request["_id"], "deliveredAt": timestamp(30)}
         output = StringIO()
         with (
             patch.object(dataset, "get_connection_settings", return_value=("hidden", None)),
-            patch.object(dataset, "fetch_completed_requests", return_value=([request], events)) as fetch,
-            patch.object(dataset, "write_outputs") as write,
+            patch.object(
+                dataset,
+                "fetch_real_completed_records",
+                return_value=([request], events, [pod], 0, 0),
+            ) as fetch,
+            patch.object(dataset, "write_real_outputs") as write,
             patch.object(sys, "argv", ["dataset.py", "--check"]),
             redirect_stdout(output),
         ):

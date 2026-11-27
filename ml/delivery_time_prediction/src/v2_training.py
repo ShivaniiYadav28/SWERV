@@ -11,6 +11,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyRegressor
 from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression
@@ -69,6 +70,8 @@ def model_configurations() -> dict[str, list[dict[str, Any]]]:
 
 
 def make_regressor(model_name: str, parameters: dict[str, Any]) -> Any:
+    if model_name == "median_baseline":
+        return DummyRegressor(strategy="median")
     if model_name == "linear_regression":
         return LinearRegression()
     if model_name == "random_forest":
@@ -154,6 +157,13 @@ def tune_and_save() -> dict[str, Any]:
     validation_features = build_features(validation_data)
     train_target = train_data[training.TARGET_COLUMN].astype(float)
     validation_target = validation_data[training.TARGET_COLUMN].astype(float)
+
+    # 1. Evaluate median baseline
+    baseline_model = create_pipeline(make_regressor("median_baseline", {}))
+    baseline_model.fit(train_features, train_target)
+    baseline_predictions = np.asarray(baseline_model.predict(validation_features), dtype=float)
+    baseline_metrics = regression_metrics(validation_target, baseline_predictions)
+
     tuning_results: dict[str, list[dict[str, Any]]] = {}
     selected_by_family: dict[str, dict[str, Any]] = {}
 
@@ -172,6 +182,21 @@ def tune_and_save() -> dict[str, Any]:
         selected_by_family[family] = min(
             family_results, key=lambda result: result["metrics"]["mae_minutes"]
         )
+
+    comparison_vs_baseline: dict[str, dict[str, Any]] = {}
+    for family in selected_by_family:
+        m = selected_by_family[family]["metrics"]
+        comparison_vs_baseline[family] = {
+            "mae_minutes": m["mae_minutes"],
+            "rmse_minutes": m["rmse_minutes"],
+            "r2": m["r2"],
+            "mae_reduction_minutes": round(baseline_metrics["mae_minutes"] - m["mae_minutes"], 4),
+            "mae_pct_improvement": round(
+                (baseline_metrics["mae_minutes"] - m["mae_minutes"]) / baseline_metrics["mae_minutes"] * 100, 2
+            ),
+            "rmse_reduction_minutes": round(baseline_metrics["rmse_minutes"] - m["rmse_minutes"], 4),
+            "r2_gain": round(m["r2"] - baseline_metrics["r2"], 4),
+        }
 
     selected_family = min(
         selected_by_family,
@@ -210,6 +235,7 @@ def tune_and_save() -> dict[str, Any]:
     }
     metadata = {
         "training_source": "synthetic",
+        "simulation_label": "simulated_synthetic_v2",
         "model_name": selected_family,
         "model_version": model_version,
         "feature_version": FEATURE_VERSION,
@@ -220,6 +246,9 @@ def tune_and_save() -> dict[str, Any]:
         "final_fit_rows": len(combined_data),
         "feature_columns": FEATURE_COLUMNS,
         "target_column": training.TARGET_COLUMN,
+        "baseline_metrics": baseline_metrics,
+        "validation_metrics": selected_by_family[selected_family]["metrics"],
+        "comparison_vs_baseline": comparison_vs_baseline[selected_family],
         "real_world_accuracy_validated": False,
     }
     artifact_path.with_suffix(".metadata.json").write_text(
@@ -228,15 +257,18 @@ def tune_and_save() -> dict[str, Any]:
     report = {
         "status": "v2_validation_and_model_selection_complete",
         "data_source": DATA_SOURCE,
+        "simulation_label": "simulated_synthetic_v2",
         "target_method": "src.v2_target.expected_delivery_duration shared across all v2 splits",
         "training_rows": len(train_data),
         "validation_rows": len(validation_data),
         "final_fit_rows_training_plus_validation": len(combined_data),
         "scenario_overlap": False,
+        "baseline_metrics": baseline_metrics,
         "tuning_results": tuning_results,
         "validation_metrics_by_model": {
             family: selected_by_family[family]["metrics"] for family in selected_by_family
         },
+        "model_comparison_vs_baseline": comparison_vs_baseline,
         "selected_model": selected_family,
         "selected_parameters": best_parameters,
         "validation_error_groups": grouped_error_metrics(

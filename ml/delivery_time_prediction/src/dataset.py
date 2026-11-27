@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import subprocess
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from numbers import Real
@@ -20,7 +22,7 @@ from pymongo import MongoClient
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[1]
 PROJECT_ROOT = WORKSPACE_ROOT.parents[1]
-DEFAULT_OUTPUT_DIR = WORKSPACE_ROOT / "data" / "processed"
+REAL_OUTPUT_DIR = WORKSPACE_ROOT / "data" / "real"
 TARGET_COLUMN = "delivery_duration_minutes"
 EARTH_RADIUS_KM = 6371.0088
 MINIMUM_TRAINING_RECORDS = 200
@@ -35,10 +37,6 @@ REQUEST_PROJECTION = {
     "createdAt": 1,
     "assignedAgent": 1,
     "priority": 1,
-    "pickup.latitude": 1,
-    "pickup.longitude": 1,
-    "delivery.latitude": 1,
-    "delivery.longitude": 1,
     "package.category": 1,
     "package.weightKg": 1,
     "package.quantity": 1,
@@ -50,8 +48,21 @@ ACTIVITY_PROJECTION = {
     "createdAt": 1,
     "newValue.status": 1,
     "newValue.agentId": 1,
-    "newValue.coordinates": 1,
     "previousValue.agentId": 1,
+}
+POD_PROJECTION = {
+    "_id": 1,
+    "dispatchRequestId": 1,
+    "deliveredAt": 1,
+}
+SYNTHETIC_MARKER_PROJECTION = {
+    "dataSource": 1,
+    "data_source": 1,
+    "source": 1,
+    "provenance": 1,
+    "mode": 1,
+    "isDemo": 1,
+    "isSynthetic": 1,
 }
 
 FEATURE_COLUMNS = [
@@ -67,6 +78,22 @@ FEATURE_COLUMNS = [
     "destination_longitude",
     "straight_line_distance_km",
 ]
+LOCATION_COLUMNS = [
+    "pickup_latitude",
+    "pickup_longitude",
+    "destination_latitude",
+    "destination_longitude",
+    "straight_line_distance_km",
+]
+REAL_FEATURE_COLUMNS = [
+    "request_created_at",
+    "assigned_at",
+    "priority",
+    "package_category",
+    "weight_kg",
+    "quantity",
+]
+REAL_PROVENANCE_VALUES = {"real", "operational", "production", "live"}
 
 
 class InvalidDelivery(ValueError):
@@ -360,6 +387,90 @@ def fetch_completed_requests(
         client.close()
 
 
+def _stream_find(collection: Any, query: dict, projection: dict):
+    cursor = collection.find(query, projection=projection)
+    if hasattr(cursor, "batch_size"):
+        cursor = cursor.batch_size(1000)
+    return cursor
+
+
+def _record_provenance(record: dict[str, Any]) -> str:
+    source_values = [
+        str(record.get(field, "")).strip().lower()
+        for field in ("dataSource", "data_source", "source", "provenance", "mode")
+        if record.get(field) not in (None, "")
+    ]
+    synthetic_values = {"synthetic", "synthetic_demo", "synthetic-demo", "demo"}
+    if (
+        record.get("isDemo") is True
+        or record.get("isSynthetic") is True
+        or any(
+            value in synthetic_values or "synthetic" in value or "demo" in value
+            for value in source_values
+        )
+    ):
+        return "synthetic_or_demo"
+    if source_values and all(value in REAL_PROVENANCE_VALUES for value in source_values):
+        return "real"
+    return "unknown"
+
+
+def fetch_real_completed_records(
+    mongo_uri: str, database_name: str | None
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int, int]:
+    """Stream only the projected fields required to build real delivery labels."""
+    client = MongoClient(mongo_uri, serverSelectionTimeoutMS=8000)
+    try:
+        database = (
+            client[database_name]
+            if database_name
+            else client.get_default_database(default="test")
+        )
+        request_projection = {**REQUEST_PROJECTION, **SYNTHETIC_MARKER_PROJECTION}
+        requests = []
+        excluded_synthetic = 0
+        excluded_unknown_provenance = 0
+        for request in _stream_find(
+            database["dispatchrequests"],
+            {"status": "delivered"},
+            request_projection,
+        ):
+            provenance = _record_provenance(request)
+            if provenance == "synthetic_or_demo":
+                excluded_synthetic += 1
+            elif provenance == "unknown":
+                excluded_unknown_provenance += 1
+            else:
+                requests.append(request)
+
+        request_ids = [request["_id"] for request in requests]
+        if not request_ids:
+            return requests, [], [], excluded_synthetic, excluded_unknown_provenance
+
+        activities = []
+        for activity in _stream_find(
+            database["dispatchrequestactivities"],
+            {
+                "dispatchRequestId": {"$in": request_ids},
+                "eventType": {
+                    "$in": ["assignment_changed", "status_changed", "locations_changed"]
+                },
+            },
+            ACTIVITY_PROJECTION,
+        ):
+            activities.append(activity)
+        pods = []
+        for pod in _stream_find(
+            database["proofofdeliveries"],
+            {"dispatchRequestId": {"$in": request_ids}},
+            POD_PROJECTION,
+        ):
+            pods.append(pod)
+        return requests, activities, pods, excluded_synthetic, excluded_unknown_provenance
+    finally:
+        client.close()
+
+
 def count_missing_values(dataframe: pd.DataFrame, columns: list[str]) -> dict[str, int]:
     if dataframe.empty:
         return {column: 0 for column in columns}
@@ -370,11 +481,16 @@ def count_missing_values(dataframe: pd.DataFrame, columns: list[str]) -> dict[st
 
 
 def prepare_dataset(
-    requests: list[dict[str, Any]], activities: list[dict[str, Any]]
+    requests: list[dict[str, Any]],
+    activities: list[dict[str, Any]],
+    pods: list[dict[str, Any]] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     activities_by_request: dict[Any, list[dict[str, Any]]] = defaultdict(list)
     for activity in activities:
         activities_by_request[activity.get("dispatchRequestId")].append(activity)
+    pods_by_request: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+    for pod in pods or []:
+        pods_by_request[pod.get("dispatchRequestId")].append(pod)
 
     rows = []
     invalid_reasons: Counter[str] = Counter()
@@ -385,18 +501,42 @@ def prepare_dataset(
             assigned_at, picked_up_at, _, delivered_at, assignment_activity = find_delivery_events(
                 request, activities_by_request.get(request.get("_id"), [])
             )
+            matching_pods = pods_by_request.get(request.get("_id"), [])
+            if pods is not None:
+                if not matching_pods:
+                    raise InvalidDelivery("missing_pod_delivery_timestamp")
+                if len(matching_pods) != 1:
+                    raise InvalidDelivery("duplicate_pod_records")
+                pod_delivered_at = parse_timestamp(
+                    matching_pods[0].get("deliveredAt"), "pod_delivery_timestamp"
+                )
+                if pod_delivered_at != delivered_at:
+                    raise InvalidDelivery("pod_lifecycle_delivery_conflict")
             if delivered_at <= assigned_at:
                 raise InvalidDelivery("non_positive_assignment_to_delivery_duration")
             if assigned_at > picked_up_at:
                 raise InvalidDelivery("assignment_after_pickup")
 
             request_activities = activities_by_request.get(request.get("_id"), [])
-            pickup, destination, used_snapshot, omitted_for_history = assignment_coordinate_pairs(
-                request, assignment_activity, request_activities, assigned_at
-            )
+            if pods is None:
+                pickup, destination, used_snapshot, omitted_for_history = assignment_coordinate_pairs(
+                    request, assignment_activity, request_activities, assigned_at
+                )
+            else:
+                pickup, destination = None, None
+                used_snapshot, omitted_for_history = False, False
             feature_row = build_feature_row(
                 request, assigned_at, delivered_at, pickup, destination
             )
+            if pods is not None:
+                for column in LOCATION_COLUMNS:
+                    feature_row.pop(column, None)
+                feature_row.update({
+                    "dispatch_id": str(request.get("_id")),
+                    "pod_id": str(matching_pods[0].get("_id")),
+                    "lifecycle_delivered_at": delivered_at.isoformat(),
+                    "pod_delivered_at": pod_delivered_at.isoformat(),
+                })
             rows.append(feature_row)
             coordinate_snapshot_rows += int(used_snapshot)
             coordinates_omitted_due_to_location_history += int(omitted_for_history)
@@ -404,17 +544,23 @@ def prepare_dataset(
             invalid_reasons[str(error)] += 1
 
     columns = FEATURE_COLUMNS + [TARGET_COLUMN]
+    if pods is not None:
+        columns = REAL_FEATURE_COLUMNS + [TARGET_COLUMN]
+        columns += [
+            "dispatch_id",
+            "pod_id",
+            "lifecycle_delivered_at",
+            "pod_delivered_at",
+        ]
     dataframe = pd.DataFrame(rows, columns=columns)
     for column in [
         "weight_kg",
         "quantity",
-        "pickup_latitude",
-        "pickup_longitude",
-        "destination_latitude",
-        "destination_longitude",
         "straight_line_distance_km",
         TARGET_COLUMN,
     ]:
+        if column not in dataframe:
+            continue
         dataframe[column] = pd.to_numeric(dataframe[column], errors="coerce")
 
     missing_columns = [
@@ -424,20 +570,13 @@ def prepare_dataset(
         "quantity",
     ]
     missing_feature_values = count_missing_values(dataframe, missing_columns)
-    missing_feature_values.update(
-        count_missing_values(
-            dataframe,
-            [
-                "pickup_latitude",
-                "pickup_longitude",
-                "destination_latitude",
-                "destination_longitude",
-                "straight_line_distance_km",
-            ],
+    if pods is None:
+        missing_feature_values.update(
+            count_missing_values(dataframe, LOCATION_COLUMNS)
         )
-    )
+    feature_columns = REAL_FEATURE_COLUMNS if pods is not None else FEATURE_COLUMNS
     complete_feature_records = int(
-        dataframe[FEATURE_COLUMNS].notna().all(axis=1).sum()
+        dataframe[feature_columns].notna().all(axis=1).sum()
     )
     usable_record_count = len(dataframe)
     planned_test_set_size = (
@@ -465,7 +604,7 @@ def prepare_dataset(
         "planned_chronological_test_set_size": planned_test_set_size,
         "target_column": TARGET_COLUMN,
         "target_definition": "delivered_at minus the final assignment_at before pickup, in minutes",
-        "feature_columns": FEATURE_COLUMNS,
+        "feature_columns": feature_columns,
         "excluded_agent_vehicle_type_reason": (
             "Agent vehicle attributes are not recorded in assignment activity history, "
             "so current values cannot reliably establish historical values."
@@ -477,8 +616,184 @@ def prepare_dataset(
             coordinates_omitted_due_to_location_history
         ),
         "prediction_time_columns_only": True,
+        "pod_timestamp_comparison": "exact UTC instant equality",
+        "pod_timestamp_conflicts": int(invalid_reasons["pod_lifecycle_delivery_conflict"]),
+        "incomplete_pod_records": int(
+            invalid_reasons["missing_pod_delivery_timestamp"]
+            + invalid_reasons["missing_or_invalid_pod_delivery_timestamp"]
+        ),
+        "invalid_pod_timestamps": int(
+            invalid_reasons["missing_or_invalid_pod_delivery_timestamp"]
+        ),
+        "synthetic_rows_excluded": 0,
+        "unknown_provenance_rows_excluded": 0,
     }
     return dataframe, report
+
+
+def add_chronological_splits(dataframe: pd.DataFrame) -> pd.DataFrame:
+    """Split in time order without separating equal assignment timestamps."""
+    result = dataframe.copy()
+    result["_split_timestamp"] = pd.to_datetime(
+        result["assigned_at"], utc=True, errors="coerce"
+    )
+    if result["_split_timestamp"].isna().any():
+        raise ValueError("Assignment timestamps must be valid before splitting.")
+    result = result.sort_values("_split_timestamp", kind="stable").reset_index(drop=True)
+    timestamp_groups = result.groupby("_split_timestamp", sort=True).size()
+    group_count = len(timestamp_groups)
+    row_count = len(result)
+    cumulative = timestamp_groups.cumsum().to_list()
+
+    if group_count >= 3:
+        train_boundary = min(
+            range(1, group_count - 1),
+            key=lambda boundary: abs(cumulative[boundary - 1] - row_count * 0.70),
+        )
+        validation_boundary = min(
+            range(train_boundary + 1, group_count),
+            key=lambda boundary: abs(cumulative[boundary - 1] - row_count * 0.85),
+        )
+        train_timestamps = set(timestamp_groups.index[:train_boundary])
+        validation_timestamps = set(
+            timestamp_groups.index[train_boundary:validation_boundary]
+        )
+    elif group_count == 2:
+        train_timestamps = {timestamp_groups.index[0]}
+        validation_timestamps = set()
+    elif group_count == 1:
+        train_timestamps = set(timestamp_groups.index)
+        validation_timestamps = set()
+    else:
+        train_timestamps = set()
+        validation_timestamps = set()
+
+    split_labels = []
+    for timestamp in result["_split_timestamp"]:
+        if timestamp in train_timestamps:
+            split_labels.append("train")
+        elif timestamp in validation_timestamps:
+            split_labels.append("validation")
+        else:
+            split_labels.append("test")
+    result["dataset_split"] = split_labels
+    result.drop(columns="_split_timestamp", inplace=True)
+    return result
+
+
+def _git_revision() -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=PROJECT_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() or None
+
+
+def _working_tree_dirty() -> bool:
+    try:
+        result = subprocess.run(
+            ["git", "status", "--porcelain", "--", "ml/delivery_time_prediction"],
+            cwd=PROJECT_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return bool(result.stdout.strip())
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_real_outputs(
+    dataframe: pd.DataFrame, report: dict[str, Any], output_dir: Path = REAL_OUTPUT_DIR
+) -> tuple[Path, Path, Path]:
+    """Write a real-only CSV, quality report, and provenance manifest locally."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    export_data = dataframe.drop(columns=LOCATION_COLUMNS, errors="ignore")
+    split_data = add_chronological_splits(export_data)
+    csv_path = output_dir / "delivery_time_dataset.csv"
+    report_path = output_dir / "data_quality_report.json"
+    manifest_path = output_dir / "manifest.json"
+    split_counts = {
+        split: int(split_data["dataset_split"].eq(split).sum())
+        for split in ("train", "validation", "test")
+    }
+    export_report = {
+        **report,
+        "exported_at_utc": datetime.now(timezone.utc).isoformat(),
+        "time_coverage": {
+            "start_utc": split_data["lifecycle_delivered_at"].min()
+            if not split_data.empty else None,
+            "end_utc": split_data["lifecycle_delivered_at"].max()
+            if not split_data.empty else None,
+        },
+        "label_availability": {
+            "verified_records": len(split_data),
+            "label_column": TARGET_COLUMN,
+        },
+        "split_counts": split_counts,
+        "split_timestamp_column": "assigned_at",
+        "training_ready": (
+            split_counts["train"] >= MINIMUM_TRAINING_RECORDS
+            and split_counts["validation"] >= MINIMUM_CHRONOLOGICAL_TEST_RECORDS
+            and split_counts["test"] >= MINIMUM_CHRONOLOGICAL_TEST_RECORDS
+        ),
+        "minimum_total_records": MINIMUM_TRAINING_RECORDS,
+        "minimum_split_records": {
+            "train": MINIMUM_TRAINING_RECORDS,
+            "validation": MINIMUM_CHRONOLOGICAL_TEST_RECORDS,
+            "test": MINIMUM_CHRONOLOGICAL_TEST_RECORDS,
+        },
+        "feature_columns": REAL_FEATURE_COLUMNS,
+        "provenance_columns_excluded_from_features": [
+            "dispatch_id",
+            "pod_id",
+            "lifecycle_delivered_at",
+            "pod_delivered_at",
+            "dataset_split",
+        ],
+    }
+    split_data.to_csv(csv_path, index=False, na_rep="")
+    report_path.write_text(
+        json.dumps(export_report, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    manifest = {
+        "dataset": "delivery_time",
+        "source_collections": [
+            "dispatchrequests",
+            "dispatchrequestactivities",
+            "proofofdeliveries",
+        ],
+        "exported_at_utc": export_report["exported_at_utc"],
+        "code_revision": _git_revision(),
+        "working_tree_dirty": _working_tree_dirty(),
+        "synthetic_rows": 0,
+        "csv_sha256": _sha256_file(csv_path),
+        "quality_report_sha256": _sha256_file(report_path),
+        "feature_columns": REAL_FEATURE_COLUMNS,
+        "target_column": TARGET_COLUMN,
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return csv_path, report_path, manifest_path
 
 
 def write_outputs(
@@ -505,24 +820,35 @@ def main() -> None:
 
     mongo_uri, database_name = get_connection_settings()
     try:
-        requests, activities = fetch_completed_requests(mongo_uri, database_name)
-    except Exception as error:
+        (
+            requests,
+            activities,
+            pods,
+            excluded_synthetic,
+            excluded_unknown_provenance,
+        ) = fetch_real_completed_records(
+            mongo_uri, database_name
+        )
+    except Exception:
         # Driver exceptions can include connection details; keep output sanitized.
         raise RuntimeError(
             "Could not read the SWERV MongoDB collections. Check the URI, "
             "database name, network access, and read permissions."
-        ) from error
+        ) from None
 
-    dataframe, report = prepare_dataset(requests, activities)
+    dataframe, report = prepare_dataset(requests, activities, pods)
+    report["synthetic_rows_excluded"] = excluded_synthetic
+    report["unknown_provenance_rows_excluded"] = excluded_unknown_provenance
     if arguments.check:
         output = {**report, "dataset_files_written": False}
     else:
-        csv_path, report_path = write_outputs(dataframe, report, DEFAULT_OUTPUT_DIR)
+        csv_path, report_path, manifest_path = write_real_outputs(dataframe, report)
         output = {
             **report,
             "dataset_files_written": True,
             "csv_path": str(csv_path),
             "report_path": str(report_path),
+            "manifest_path": str(manifest_path),
         }
     print(json.dumps(output, indent=2))
 

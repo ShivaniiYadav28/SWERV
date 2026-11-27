@@ -10,7 +10,7 @@ accuracy.
 
 - Python 3.10 or newer
 - A MongoDB URI with read access to `dispatchrequests` and
-  `dispatchrequestactivities`
+  `dispatchrequestactivities` and `proofOfDeliveries`
 
 The pipeline only uses MongoDB `find` queries. For least-privilege access, use a
 MongoDB account with read-only permissions for the SWERV database.
@@ -46,46 +46,57 @@ progress without writing the CSV or report:
 python src/dataset.py --check
 ```
 
-Refresh the dataset and quality report from real completed delivery records:
+Export the verified real dataset and its quality report:
 
 ```powershell
 python src/dataset.py
 ```
 
-Both commands use read-only MongoDB queries. The refresh command rewrites only
-the local processed CSV and report; it does not insert, update, or delete
-MongoDB records. The report includes total delivered requests, valid and
-excluded records with reasons, missing values, records with complete
-assignment-time features, additional valid deliveries needed to reach 200, and
-the chronological test-set size when the training threshold has been met.
+Both commands use projected, batched MongoDB reads only. The export command
+writes only under the ignored local `data/real/` directory; it does not modify
+the tracked processed or synthetic datasets and does not insert, update, or
+delete MongoDB records. The report includes valid and excluded records with
+reasons, POD/lifecycle timestamp conflicts, missing values, label availability,
+chronological split counts, and training readiness.
 
-Outputs are written to `data/processed/`:
+Outputs are written to `data/real/`:
 
 - `delivery_time_dataset.csv`
 - `data_quality_report.json`
+- `manifest.json`
 
-The CSV contains one row per usable completed delivery. Its target is
-`delivery_duration_minutes`, calculated as delivery time minus the final
-assignment time before pickup. `request_created_at`, `assigned_at`, request
-priority, package fields, valid coordinates, and straight-line distance are
-prediction-time inputs. `picked_up_at`, `delivered_at`, final status, and later
-GPS observations are not exported. The target is a label, not a model input.
+Each row must have explicitly established real/operational provenance and
+exactly one POD from the physical MongoDB collection `proofofdeliveries`. Its
+lifecycle `delivered` event timestamp must exactly match the POD `deliveredAt`
+instant after UTC normalization; missing, duplicate, invalid, and conflicting
+POD data is excluded and reported. Synthetic/demo and unknown-provenance
+records are excluded and counted separately. Provenance must contain an
+explicit recognized real marker (`real`, `operational`, `production`, or
+`live`); missing, unrecognized, or conflicting markers are not treated as real.
+The target is `delivery_duration_minutes`, calculated from the final valid
+assignment before pickup to the verified delivery time. Dispatch and POD IDs,
+timestamps, and split labels are provenance columns, not model inputs. The
+explicit feature allowlist contains request/assignment times, priority, and
+package fields. Pickup/destination coordinates and assignment coordinate
+snapshots are not queried or exported.
+The manifest records source collections, export time, code revision, hashes,
+and `synthetic_rows: 0`.
 
-Each request is matched to its activity records. With repeated assignments,
-the pipeline uses the latest assignment event before pickup and verifies it
-matches the agent currently assigned to the completed request. New assignment
-events store a snapshot of pickup and destination coordinates as they were at
-that assignment. For older assignment events without a snapshot, the extractor
-uses the request's current coordinates only when the activity history has no
-later location change. If a location-change timestamp is missing or a change
-occurred at or after assignment, both coordinates are omitted for that legacy
-row. Agent GPS history is never used as a substitute.
+The export is split chronologically by assignment time into train/validation/
+test partitions. Records sharing the same assignment timestamp remain in one
+partition. Readiness is false unless the existing 200-record training floor is
+preserved and all three partitions meet their minimum sizes. Export does not
+train or retrain any model. The real output is intentionally separate from the
+current training workflow; wait for separate approval before training.
 
-The extractor validates assignment, assigned, pickup, in-transit and delivery
-events; duplicate lifecycle events; event ordering; reassignment history; the
-final assigned agent; positive target duration; and coordinate ranges. Missing
-coordinates are allowed, while partial or invalid coordinate pairs make a row
-invalid. Invalid rows are excluded and counted by reason in the quality report.
+Each request is matched to its lifecycle and assignment activity records. With
+repeated assignments, the pipeline uses the latest assignment event before
+pickup and verifies it matches the agent currently assigned to the completed
+request. The real exporter validates assignment, assigned, pickup, in-transit
+and delivery events; duplicate lifecycle events; event ordering; reassignment
+history; the final assigned agent; positive target duration; and the verified
+POD timestamp. Invalid rows are excluded and counted by reason in the quality
+report. Agent GPS history is never queried or used.
 
 Agent vehicle type is currently left out: SWERV activity events do not capture
 the vehicle value at assignment time, and the agent's current vehicle value
@@ -93,35 +104,14 @@ cannot establish what it was historically. The MongoDB projection also omits
 customer names, email, phone, address, instructions, agent data, and credential
 or tracking collections.
 
-## Train and evaluate models
+## Training remains separate
 
-After generating the dataset, run the training and evaluation pipeline from
-this workspace:
-
-```powershell
-python src/training.py
-```
-
-The module uses an explicit allowlist of features available at assignment time.
-It derives request-to-assignment minutes and hour/day features from the two
-available timestamps, imputes missing numeric values with the median, imputes
-missing categories with the most common value, and one-hot encodes categories.
-The target column is read separately and is never selected as an input. Pickup
-time, delivery time, final status, and later GPS observations are not used.
-
-The Linear Regression baseline is compared with Random Forest and Gradient
-Boosting regressors. When eligible, the pipeline sorts by assignment time and
-holds out the newest 20% (at least 40 records) for testing. It reports MAE,
-RMSE, and R². It requires at least 200 valid labeled deliveries before fitting
-or saving model artifacts. This is a conservative minimum for a training set
-plus a useful chronological holdout, not proof that any model is reliable;
-metrics remain exploratory until validated on more future deliveries.
-
-With the current five rows, it refuses to fit models or report performance,
-explaining that the training and test samples would be too small. It writes
-that decision to `data/processed/training_evaluation_report.json` and saves no
-model files. Once the threshold is met, trained pipelines are saved under
-`models/` as joblib files.
+The real exporter writes only to `data/real/` and does not feed or invoke the
+existing training command. Do not copy the exported data into `data/processed/`
+or train on it as part of this readiness workflow. Model training and real-data
+model evaluation require separate approval. The existing trainer retains its
+200-record minimum and chronological test gate; synthetic and real datasets
+must remain separate.
 
 ## Independent synthetic evaluation
 
@@ -140,10 +130,89 @@ files under `data/processed/independent_testing/`. The report records the
 artifact hash before and after evaluation. These results remain synthetic-only
 and are not real-world validation.
 
-Run the safety and preprocessing tests with Python's built-in test runner:
+Run the safety, extraction, and export tests with Python's built-in test runner:
 
 ```powershell
 python -m unittest discover -s tests -v
+```
+
+## LaDe-D local research dataset
+
+The separate `src.lade_research` workflow prepares a 10,000-row local research
+subset from one pinned LaDe-D Jilin delivery shard. It does not call MongoDB,
+modify the existing SWERV datasets, change production features, or save a model:
+
+```powershell
+python -m src.lade_research
+```
+
+The source is a 2,271,457-byte Parquet file from the Hugging Face dataset at a
+pinned revision. Although the official project overview describes CSV files,
+the selected current Hugging Face artifact is Parquet; the script converts its
+validated rows to a prepared CSV. Only this one delivery shard is downloaded;
+no pickup data, trajectories, or other city shards are used. Raw input is
+stored under ignored `data/raw/`, and prepared files are stored under ignored
+`data/real/lade_d/`.
+
+The preparation validates unique `order_id` values, timestamp formats,
+positive durations, `ds`/delivery-date agreement, and the documented
+2022-05-01 through 2022-10-31 coverage. It reports every exclusion reason and
+the number of valid unique rows before selection; it refuses to evaluate unless
+at least 10,000 are available. Delivery duration is computed only as
+`delivery_time - accept_time`, interpreting source times as China Standard
+Time (UTC+08:00) and storing timestamps in UTC.
+
+The CSV retains UTC timestamps and source-row provenance for audit, but omits
+raw package/courier IDs, coordinates, GPS fields, and all other source fields.
+The model's explicit feature allowlist contains only acceptance-time hour,
+weekday, and month. Delivery timestamps and labels are never model inputs.
+Equal acceptance timestamps remain in one chronological train/validation/test
+split. The script compares a train-median baseline with two regressors, selects
+using validation MAE, then reports held-out test metrics. It saves no model;
+results are marked successful only if the selected model beats the median
+baseline on test MAE.
+
+The Hugging Face card carries Apache-2.0 license metadata, while the
+maintainers describe LaDe as research-purpose data and refer to terms that are
+not linked in the fetched README. This workflow is limited to local research
+evaluation, not deployment or production use. Resolve any additional terms
+with the dataset provider before broader use. Outputs include a quality report,
+evaluation report, and a manifest with source and output hashes, source/code
+revisions, time coverage, and `synthetic_rows: 0`. The dataset is external
+research data and must never be represented as SWERV operational data.
+
+### All-valid Jilin feature research
+
+The follow-up `src.lade_research_v2` workflow uses the already-downloaded,
+hash-pinned Jilin shard and writes a new bundle to
+`data/real/lade_d_all_valid_v3/`. It refuses to run if that output directory
+already exists, preserving both the earlier 10k dataset and any previous v2
+results. It performs no MongoDB access and saves no model artifacts:
+
+```powershell
+python -m src.lade_research_v2
+```
+
+This version uses all valid unique source rows (not a chronological prefix),
+derives minute-of-day and cyclic acceptance-time, weekday, and month features,
+and excludes `aoi_type` because the source documentation does not establish
+that it is available at prediction time. It also excludes region and all
+identifiers, coordinates, GPS, delivery-time, delivery-date, and post-delivery
+fields from model features.
+
+Evaluation uses expanding monthly validation blocks (June, July, and August)
+and a final September-October test period. Both a training-only global median
+and a training-only hourly median with a global fallback are evaluated against
+Gradient Boosting and Random Forest using absolute-error objectives. Reports
+include MAE, RMSE, R², monthly test metrics, acceptance-hour sample counts and
+errors, fold-level stability, and the source/output hashes. No improvement is
+claimed unless a model beats both baselines in every rolling validation fold
+and in the final test period.
+
+Focused preparation tests:
+
+```powershell
+python -m unittest discover -s tests -p test_lade_research.py -v
 ```
 
 ## Synthetic prototype
@@ -210,12 +279,17 @@ python -m uvicorn src.api:app --host 127.0.0.1 --port 8001
 ```
 
 Open `http://127.0.0.1:8001/docs` for the local API description. `GET /health`
-reports whether the service is running and whether a model is available. `POST /predict`
-accepts only request creation and assignment timestamps, priority,
-package category, weight, quantity, and optional pickup/destination coordinate
-pairs. It rejects extra fields such as delivery time or final status. Straight-
-line distance is derived from valid coordinate pairs using the same calculation
-as the dataset pipeline.
+reports service status (`status: "ok"`), model availability (`model_available`),
+the loaded model/baseline version (`model_version`), and artifact loading
+status (`artifacts_loaded`). `POST /predict` accepts only request creation and
+assignment timestamps, priority, package category, weight, quantity, and optional
+pickup/destination coordinate pairs. It rejects extra fields such as delivery time
+or final status. Straight-line distance is derived from valid coordinate pairs using
+the same calculation as the dataset pipeline.
+
+For deployment configuration, Render settings, artifact loading strategies, and
+backend integration architecture, see [DEPLOYMENT.md](DEPLOYMENT.md) and
+[render.yaml](render.yaml).
 
 The service defaults to the selected synthetic Gradient Boosting model, or the
 path set by `DELIVERY_MODEL_PATH`. It verifies that the artifact is a fitted
