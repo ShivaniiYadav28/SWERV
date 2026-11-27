@@ -12,6 +12,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.dummy import DummyRegressor
+from sklearn.ensemble import GradientBoostingRegressor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -35,13 +36,16 @@ def make_hourly_source(row_count: int) -> pd.DataFrame:
 
 class DemandTrainingTests(unittest.TestCase):
     def test_bundled_artifact_hash_and_synthetic_metadata_are_valid(self) -> None:
-        _, feature_columns, model_version = load_saved_model()
+        model, feature_columns, model_version = load_saved_model()
         metadata = json.loads(METADATA_PATH.read_text(encoding="utf-8"))
 
+        self.assertIsInstance(model, GradientBoostingRegressor)
         self.assertEqual(model_version, "gradient_boosting-synthetic-a62c1700d5fb")
         self.assertEqual(feature_columns, FEATURE_COLUMNS)
         self.assertEqual(metadata["training_source"], "synthetic")
         self.assertEqual(metadata["artifact_sha256"], sha256_file(MODEL_PATH))
+        sample = pd.DataFrame([[0] * len(feature_columns)], columns=feature_columns)
+        self.assertTrue(np.isfinite(model.predict(sample)).all())
 
     def test_missing_model_artifact_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

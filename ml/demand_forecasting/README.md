@@ -166,6 +166,44 @@ test periods; do not randomly split time-series rows. Any fitted preprocessing
 must use training data only. Synthetic evaluation remains separate from
 real-world validation.
 
+## Read-only real-data export foundation
+
+The separate `src.real_dataset` exporter reads projected dispatch IDs,
+`createdAt`, and provenance markers from the existing backend MongoDB
+configuration. Only explicitly marked real/operational records are eligible;
+synthetic/demo and unknown-provenance records are excluded and counted
+separately. Recognized real markers are `real`, `operational`, `production`,
+and `live`; missing, unrecognized, or conflicting markers are not treated as
+real. A second read-only query reports documents with missing or
+non-date `createdAt` values, including counts by provenance. These documents
+are not treated as demand observations or zero-count hours. The exporter never
+writes to MongoDB and does not connect to the prediction service or retrain
+the synthetic model. Install the workspace requirements before using it.
+
+The caller must supply hour-aligned UTC coverage bounds. Empty hours remain
+missing unless the operator can verify complete source coverage and explicitly
+passes `--confirm-complete-coverage`; only then may empty hours inside that
+attested interval be represented as zero. A bucket containing a dispatch of
+unknown provenance remains missing even when coverage is attested. Never
+attest coverage based only on the first and last observed dispatch.
+
+Example (do not run until real-data export is separately approved):
+
+```powershell
+python -m src.real_dataset `
+  --coverage-start 2025-01-01T00:00:00Z `
+  --coverage-end 2026-01-01T00:00:00Z
+```
+
+Add `--confirm-complete-coverage` only when the interval's completeness is
+independently verified. Outputs are local-only under the ignored
+`data/real/` directory: a UTC hourly CSV with source dispatch IDs outside the
+feature allowlist, a quality report, and a hash/provenance manifest. The report
+lists missing intervals, source and label counts, time coverage, chronological
+split counts, and readiness. Readiness requires at least 365 days of attested
+coverage, complete labels, and minimum split sizes. This exporter does not
+change the synthetic-only trainer.
+
 ## Tests
 
 Run the focused checks with Python's built-in test runner:

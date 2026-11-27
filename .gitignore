@@ -32,6 +32,10 @@ __pycache__/
 htmlcov/
 *.egg-info/
 
+# Real operational ML exports are local-only and must never be committed.
+ml/*/data/real/
+ml/*/data/raw/
+
 # Logs and temporary files.
 logs/
 *.log
